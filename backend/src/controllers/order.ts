@@ -1,73 +1,68 @@
 import { NextFunction, Request, Response } from 'express'
-import { FilterQuery, Error as MongooseError, Types } from 'mongoose'
+import {
+    QueryFilter,
+    Error as MongooseError,
+    PipelineStage,
+    Types,
+} from 'mongoose'
+import validator from 'validator'
 import BadRequestError from '../errors/bad-request-error'
 import NotFoundError from '../errors/not-found-error'
-import Order, { IOrder } from '../models/order'
+import Order, { IOrder, StatusType } from '../models/order'
 import Product, { IProduct } from '../models/product'
 import User from '../models/user'
+import {
+    getDate,
+    getNumber,
+    getPagination,
+    getSearchRegExp,
+    getSort,
+    getString,
+} from '../utils/query'
 
-// eslint-disable-next-line max-len
-// GET /orders?page=2&limit=5&sort=totalAmount&order=desc&orderDateFrom=2024-07-01&orderDateTo=2024-08-01&status=delivering&totalAmountFrom=100&totalAmountTo=1000&search=%2B1
+const sortableFields = ['createdAt', 'orderNumber', 'totalAmount', 'status']
+const statuses = Object.values(StatusType) as string[]
 
+// GET /order/all?page=2&limit=5&sortField=totalAmount&sortOrder=desc&status=new&search=...
 export const getOrders = async (
     req: Request,
     res: Response,
     next: NextFunction
 ) => {
     try {
-        const {
-            page = 1,
-            limit = 10,
-            sortField = 'createdAt',
-            sortOrder = 'desc',
-            status,
-            totalAmountFrom,
-            totalAmountTo,
-            orderDateFrom,
-            orderDateTo,
-            search,
-        } = req.query
+        const { query } = req
+        const { page, limit, skip } = getPagination(query)
+        const filters: QueryFilter<IOrder> = {}
 
-        const filters: FilterQuery<Partial<IOrder>> = {}
-
-        if (status) {
-            if (typeof status === 'object') {
-                Object.assign(filters, status)
+        // Статус принимаем только строкой из списка допустимых.
+        // Раньше объект из запроса целиком попадал в фильтр — это NoSQL-инъекция.
+        if (query.status !== undefined) {
+            const status = getString(query.status, 20)
+            if (!status || !statuses.includes(status)) {
+                return next(new BadRequestError('Некорректный статус заказа'))
             }
-            if (typeof status === 'string') {
-                filters.status = status
-            }
+            filters.status = status
         }
 
-        if (totalAmountFrom) {
+        const totalAmountFrom = getNumber(query.totalAmountFrom)
+        const totalAmountTo = getNumber(query.totalAmountTo)
+        if (totalAmountFrom !== undefined || totalAmountTo !== undefined) {
             filters.totalAmount = {
-                ...filters.totalAmount,
-                $gte: Number(totalAmountFrom),
+                ...(totalAmountFrom !== undefined && { $gte: totalAmountFrom }),
+                ...(totalAmountTo !== undefined && { $lte: totalAmountTo }),
             }
         }
 
-        if (totalAmountTo) {
-            filters.totalAmount = {
-                ...filters.totalAmount,
-                $lte: Number(totalAmountTo),
-            }
-        }
-
-        if (orderDateFrom) {
+        const orderDateFrom = getDate(query.orderDateFrom)
+        const orderDateTo = getDate(query.orderDateTo)
+        if (orderDateFrom || orderDateTo) {
             filters.createdAt = {
-                ...filters.createdAt,
-                $gte: new Date(orderDateFrom as string),
+                ...(orderDateFrom && { $gte: orderDateFrom }),
+                ...(orderDateTo && { $lte: orderDateTo }),
             }
         }
 
-        if (orderDateTo) {
-            filters.createdAt = {
-                ...filters.createdAt,
-                $lte: new Date(orderDateTo as string),
-            }
-        }
-
-        const aggregatePipeline: any[] = [
+        const aggregatePipeline: PipelineStage[] = [
             { $match: filters },
             {
                 $lookup: {
@@ -89,35 +84,29 @@ export const getOrders = async (
             { $unwind: '$products' },
         ]
 
-        if (search) {
-            const searchRegex = new RegExp(search as string, 'i')
-            const searchNumber = Number(search)
-
-            const searchConditions: any[] = [{ 'products.title': searchRegex }]
-
-            if (!Number.isNaN(searchNumber)) {
+        const searchRegex = getSearchRegExp(query.search)
+        if (searchRegex) {
+            const searchNumber = getNumber(query.search)
+            const searchConditions: QueryFilter<IOrder>[] = [
+                { 'products.title': searchRegex },
+            ]
+            if (searchNumber !== undefined) {
                 searchConditions.push({ orderNumber: searchNumber })
             }
-
-            aggregatePipeline.push({
-                $match: {
-                    $or: searchConditions,
-                },
-            })
-
+            aggregatePipeline.push({ $match: { $or: searchConditions } })
             filters.$or = searchConditions
         }
 
-        const sort: { [key: string]: any } = {}
-
-        if (sortField && sortOrder) {
-            sort[sortField as string] = sortOrder === 'desc' ? -1 : 1
-        }
-
         aggregatePipeline.push(
-            { $sort: sort },
-            { $skip: (Number(page) - 1) * Number(limit) },
-            { $limit: Number(limit) },
+            {
+                $sort: getSort(
+                    query.sortField,
+                    query.sortOrder,
+                    sortableFields
+                ),
+            },
+            { $skip: skip },
+            { $limit: limit },
             {
                 $group: {
                     _id: '$_id',
@@ -133,22 +122,23 @@ export const getOrders = async (
 
         const orders = await Order.aggregate(aggregatePipeline)
         const totalOrders = await Order.countDocuments(filters)
-        const totalPages = Math.ceil(totalOrders / Number(limit))
+        const totalPages = Math.ceil(totalOrders / limit)
 
-        res.status(200).json({
+        return res.status(200).json({
             orders,
             pagination: {
                 totalOrders,
                 totalPages,
-                currentPage: Number(page),
-                pageSize: Number(limit),
+                currentPage: page,
+                pageSize: limit,
             },
         })
     } catch (error) {
-        next(error)
+        return next(error)
     }
 }
 
+// GET /order/all/me
 export const getOrdersCurrentUser = async (
     req: Request,
     res: Response,
@@ -156,23 +146,12 @@ export const getOrdersCurrentUser = async (
 ) => {
     try {
         const userId = res.locals.user._id
-        const { search, page = 1, limit = 5 } = req.query
-        const options = {
-            skip: (Number(page) - 1) * Number(limit),
-            limit: Number(limit),
-        }
+        const { page, limit, skip } = getPagination(req.query, 5)
 
         const user = await User.findById(userId)
             .populate({
                 path: 'orders',
-                populate: [
-                    {
-                        path: 'products',
-                    },
-                    {
-                        path: 'customer',
-                    },
-                ],
+                populate: [{ path: 'products' }, { path: 'customer' }],
             })
             .orFail(
                 () =>
@@ -183,21 +162,18 @@ export const getOrdersCurrentUser = async (
 
         let orders = user.orders as unknown as IOrder[]
 
-        if (search) {
-            // если не экранировать то получаем Invalid regular expression: /+1/i: Nothing to repeat
-            const searchRegex = new RegExp(search as string, 'i')
-            const searchNumber = Number(search)
+        const searchRegex = getSearchRegExp(req.query.search)
+        if (searchRegex) {
+            const searchNumber = getNumber(req.query.search)
             const products = await Product.find({ title: searchRegex })
             const productIds = products.map((product) => product._id)
 
             orders = orders.filter((order) => {
-                // eslint-disable-next-line max-len
                 const matchesProductTitle = order.products.some((product) =>
                     productIds.some((id) => id.equals(product._id))
                 )
-                // eslint-disable-next-line max-len
                 const matchesOrderNumber =
-                    !Number.isNaN(searchNumber) &&
+                    searchNumber !== undefined &&
                     order.orderNumber === searchNumber
 
                 return matchesOrderNumber || matchesProductTitle
@@ -205,25 +181,25 @@ export const getOrdersCurrentUser = async (
         }
 
         const totalOrders = orders.length
-        const totalPages = Math.ceil(totalOrders / Number(limit))
+        const totalPages = Math.ceil(totalOrders / limit)
 
-        orders = orders.slice(options.skip, options.skip + options.limit)
+        orders = orders.slice(skip, skip + limit)
 
         return res.send({
             orders,
             pagination: {
                 totalOrders,
                 totalPages,
-                currentPage: Number(page),
-                pageSize: Number(limit),
+                currentPage: page,
+                pageSize: limit,
             },
         })
     } catch (error) {
-        next(error)
+        return next(error)
     }
 }
 
-// Get order by ID
+// GET /order/:orderNumber (только администратор)
 export const getOrderByNumber = async (
     req: Request,
     res: Response,
@@ -231,7 +207,7 @@ export const getOrderByNumber = async (
 ) => {
     try {
         const order = await Order.findOne({
-            orderNumber: req.params.orderNumber,
+            orderNumber: Number(req.params.orderNumber),
         })
             .populate(['customer', 'products'])
             .orFail(
@@ -249,6 +225,7 @@ export const getOrderByNumber = async (
     }
 }
 
+// GET /order/me/:orderNumber
 export const getOrderCurrentUserByNumber = async (
     req: Request,
     res: Response,
@@ -257,7 +234,7 @@ export const getOrderCurrentUserByNumber = async (
     const userId = res.locals.user._id
     try {
         const order = await Order.findOne({
-            orderNumber: req.params.orderNumber,
+            orderNumber: Number(req.params.orderNumber),
         })
             .populate(['customer', 'products'])
             .orFail(
@@ -267,7 +244,7 @@ export const getOrderCurrentUserByNumber = async (
                     )
             )
         if (!order.customer._id.equals(userId)) {
-            // Если нет доступа не возвращаем 403, а отдаем 404
+            // Чужой заказ: не подсказываем, что он существует
             return next(
                 new NotFoundError('Заказ по заданному id отсутствует в базе')
             )
@@ -281,20 +258,22 @@ export const getOrderCurrentUserByNumber = async (
     }
 }
 
-// POST /product
+// POST /order
 export const createOrder = async (
     req: Request,
     res: Response,
     next: NextFunction
 ) => {
     try {
-        const basket: IProduct[] = []
-        const products = await Product.find<IProduct>({})
         const userId = res.locals.user._id
         const { address, payment, phone, total, email, items, comment } =
             req.body
 
-        items.forEach((id: Types.ObjectId) => {
+        const ids = (items as string[]).map((id) => new Types.ObjectId(id))
+        const products = await Product.find<IProduct>({ _id: { $in: ids } })
+
+        let totalBasket = 0
+        ids.forEach((id) => {
             const product = products.find((p) => p._id.equals(id))
             if (!product) {
                 throw new BadRequestError(`Товар с id ${id} не найден`)
@@ -302,27 +281,31 @@ export const createOrder = async (
             if (product.price === null) {
                 throw new BadRequestError(`Товар с id ${id} не продается`)
             }
-            return basket.push(product)
+            totalBasket += product.price
         })
-        const totalBasket = basket.reduce((a, c) => a + c.price, 0)
+
         if (totalBasket !== total) {
             return next(new BadRequestError('Неверная сумма заказа'))
         }
 
+        // Экранируем HTML в комментарии: <img onload=...> превратится
+        // в безопасный текст и не выполнится в админке (защита от XSS)
+        const safeComment = comment ? validator.escape(comment) : ''
+
         const newOrder = new Order({
             totalAmount: total,
-            products: items,
+            products: ids,
             payment,
             phone,
             email,
-            comment,
+            comment: safeComment,
             customer: userId,
             deliveryAddress: address,
         })
-        const populateOrder = await newOrder.populate(['customer', 'products'])
-        await populateOrder.save()
+        await newOrder.save()
+        const populatedOrder = await newOrder.populate(['customer', 'products'])
 
-        return res.status(200).json(populateOrder)
+        return res.status(200).json(populatedOrder)
     } catch (error) {
         if (error instanceof MongooseError.ValidationError) {
             return next(new BadRequestError(error.message))
@@ -331,7 +314,7 @@ export const createOrder = async (
     }
 }
 
-// Update an order
+// PATCH /order/:orderNumber (только администратор)
 export const updateOrder = async (
     req: Request,
     res: Response,
@@ -340,9 +323,9 @@ export const updateOrder = async (
     try {
         const { status } = req.body
         const updatedOrder = await Order.findOneAndUpdate(
-            { orderNumber: req.params.orderNumber },
+            { orderNumber: Number(req.params.orderNumber) },
             { status },
-            { new: true, runValidators: true }
+            { returnDocument: 'after', runValidators: true }
         )
             .orFail(
                 () =>
@@ -363,7 +346,7 @@ export const updateOrder = async (
     }
 }
 
-// Delete an order
+// DELETE /order/:id (только администратор)
 export const deleteOrder = async (
     req: Request,
     res: Response,

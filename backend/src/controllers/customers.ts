@@ -1,105 +1,97 @@
 import { NextFunction, Request, Response } from 'express'
-import { FilterQuery } from 'mongoose'
+import { QueryFilter } from 'mongoose'
 import NotFoundError from '../errors/not-found-error'
 import Order from '../models/order'
 import User, { IUser } from '../models/user'
+import {
+    getDate,
+    getNumber,
+    getPagination,
+    getSearchRegExp,
+    getSort,
+} from '../utils/query'
 
-// TODO: Добавить guard admin
-// eslint-disable-next-line max-len
-// Get GET /customers?page=2&limit=5&sort=totalAmount&order=desc&registrationDateFrom=2023-01-01&registrationDateTo=2023-12-31&lastOrderDateFrom=2023-01-01&lastOrderDateTo=2023-12-31&totalAmountFrom=100&totalAmountTo=1000&orderCountFrom=1&orderCountTo=10
+const sortableFields = [
+    'createdAt',
+    'name',
+    'totalAmount',
+    'orderCount',
+    'lastOrderDate',
+]
+
+const addRange = (
+    filters: Record<string, Record<string, unknown>>,
+    field: string,
+    operator: '$gte' | '$lte',
+    value: unknown
+) => {
+    if (value === undefined) {
+        return
+    }
+    filters[field] = { ...filters[field], [operator]: value }
+}
+
+const endOfDay = (date: Date | undefined) => {
+    if (!date) {
+        return undefined
+    }
+    date.setHours(23, 59, 59, 999)
+    return date
+}
+
+// GET /customers?page=2&limit=5&sortField=totalAmount&sortOrder=desc&search=...
 export const getCustomers = async (
     req: Request,
     res: Response,
     next: NextFunction
 ) => {
     try {
-        const {
-            page = 1,
-            limit = 10,
-            sortField = 'createdAt',
-            sortOrder = 'desc',
-            registrationDateFrom,
-            registrationDateTo,
-            lastOrderDateFrom,
-            lastOrderDateTo,
-            totalAmountFrom,
-            totalAmountTo,
-            orderCountFrom,
-            orderCountTo,
-            search,
-        } = req.query
+        const { query } = req
+        const { page, limit, skip } = getPagination(query)
+        const ranges: Record<string, Record<string, unknown>> = {}
 
-        const filters: FilterQuery<Partial<IUser>> = {}
+        addRange(
+            ranges,
+            'createdAt',
+            '$gte',
+            getDate(query.registrationDateFrom)
+        )
+        addRange(
+            ranges,
+            'createdAt',
+            '$lte',
+            endOfDay(getDate(query.registrationDateTo))
+        )
+        addRange(
+            ranges,
+            'lastOrderDate',
+            '$gte',
+            getDate(query.lastOrderDateFrom)
+        )
+        addRange(
+            ranges,
+            'lastOrderDate',
+            '$lte',
+            endOfDay(getDate(query.lastOrderDateTo))
+        )
+        addRange(
+            ranges,
+            'totalAmount',
+            '$gte',
+            getNumber(query.totalAmountFrom)
+        )
+        addRange(ranges, 'totalAmount', '$lte', getNumber(query.totalAmountTo))
+        addRange(ranges, 'orderCount', '$gte', getNumber(query.orderCountFrom))
+        addRange(ranges, 'orderCount', '$lte', getNumber(query.orderCountTo))
 
-        if (registrationDateFrom) {
-            filters.createdAt = {
-                ...filters.createdAt,
-                $gte: new Date(registrationDateFrom as string),
-            }
-        }
+        const filters: QueryFilter<IUser> = { ...ranges }
 
-        if (registrationDateTo) {
-            const endOfDay = new Date(registrationDateTo as string)
-            endOfDay.setHours(23, 59, 59, 999)
-            filters.createdAt = {
-                ...filters.createdAt,
-                $lte: endOfDay,
-            }
-        }
-
-        if (lastOrderDateFrom) {
-            filters.lastOrderDate = {
-                ...filters.lastOrderDate,
-                $gte: new Date(lastOrderDateFrom as string),
-            }
-        }
-
-        if (lastOrderDateTo) {
-            const endOfDay = new Date(lastOrderDateTo as string)
-            endOfDay.setHours(23, 59, 59, 999)
-            filters.lastOrderDate = {
-                ...filters.lastOrderDate,
-                $lte: endOfDay,
-            }
-        }
-
-        if (totalAmountFrom) {
-            filters.totalAmount = {
-                ...filters.totalAmount,
-                $gte: Number(totalAmountFrom),
-            }
-        }
-
-        if (totalAmountTo) {
-            filters.totalAmount = {
-                ...filters.totalAmount,
-                $lte: Number(totalAmountTo),
-            }
-        }
-
-        if (orderCountFrom) {
-            filters.orderCount = {
-                ...filters.orderCount,
-                $gte: Number(orderCountFrom),
-            }
-        }
-
-        if (orderCountTo) {
-            filters.orderCount = {
-                ...filters.orderCount,
-                $lte: Number(orderCountTo),
-            }
-        }
-
-        if (search) {
-            const searchRegex = new RegExp(search as string, 'i')
+        const searchRegex = getSearchRegExp(query.search)
+        if (searchRegex) {
             const orders = await Order.find(
-                {
-                    $or: [{ deliveryAddress: searchRegex }],
-                },
+                { deliveryAddress: searchRegex },
                 '_id'
-            )
-
+            ).limit(1000)
             const orderIds = orders.map((order) => order._id)
 
             filters.$or = [
@@ -108,44 +100,30 @@ export const getCustomers = async (
             ]
         }
 
-        const sort: { [key: string]: any } = {}
+        const sort = getSort(query.sortField, query.sortOrder, sortableFields)
 
-        if (sortField && sortOrder) {
-            sort[sortField as string] = sortOrder === 'desc' ? -1 : 1
-        }
-
-        const options = {
+        const users = await User.find(filters, null, {
             sort,
-            skip: (Number(page) - 1) * Number(limit),
-            limit: Number(limit),
-        }
-
-        const users = await User.find(filters, null, options).populate([
+            skip,
+            limit,
+        }).populate([
             'orders',
             {
                 path: 'lastOrder',
-                populate: {
-                    path: 'products',
-                },
-            },
-            {
-                path: 'lastOrder',
-                populate: {
-                    path: 'customer',
-                },
+                populate: [{ path: 'products' }, { path: 'customer' }],
             },
         ])
 
         const totalUsers = await User.countDocuments(filters)
-        const totalPages = Math.ceil(totalUsers / Number(limit))
+        const totalPages = Math.ceil(totalUsers / limit)
 
         res.status(200).json({
             customers: users,
             pagination: {
                 totalUsers,
                 totalPages,
-                currentPage: Number(page),
-                pageSize: Number(limit),
+                currentPage: page,
+                pageSize: limit,
             },
         })
     } catch (error) {
@@ -153,38 +131,39 @@ export const getCustomers = async (
     }
 }
 
-// TODO: Добавить guard admin
-// Get /customers/:id
+// GET /customers/:id
 export const getCustomerById = async (
     req: Request,
     res: Response,
     next: NextFunction
 ) => {
     try {
-        const user = await User.findById(req.params.id).populate([
-            'orders',
-            'lastOrder',
-        ])
+        const user = await User.findById(req.params.id)
+            .populate(['orders', 'lastOrder'])
+            .orFail(
+                () =>
+                    new NotFoundError(
+                        'Пользователь по заданному id отсутствует в базе'
+                    )
+            )
         res.status(200).json(user)
     } catch (error) {
         next(error)
     }
 }
 
-// TODO: Добавить guard admin
-// Patch /customers/:id
+// PATCH /customers/:id — меняем только разрешённые поля
 export const updateCustomer = async (
     req: Request,
     res: Response,
     next: NextFunction
 ) => {
     try {
+        const { name, phone, email } = req.body
         const updatedUser = await User.findByIdAndUpdate(
             req.params.id,
-            req.body,
-            {
-                new: true,
-            }
+            { name, phone, email },
+            { returnDocument: 'after', runValidators: true }
         )
             .orFail(
                 () =>
@@ -199,8 +178,7 @@ export const updateCustomer = async (
     }
 }
 
-// TODO: Добавить guard admin
-// Delete /customers/:id
+// DELETE /customers/:id
 export const deleteCustomer = async (
     req: Request,
     res: Response,

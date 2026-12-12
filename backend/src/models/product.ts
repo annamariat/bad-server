@@ -1,6 +1,9 @@
 import { unlink } from 'fs'
 import mongoose, { Document } from 'mongoose'
-import { join } from 'path'
+import { basename, join } from 'path'
+import { UPLOAD } from '../config'
+
+const imagesDir = join(__dirname, '../public', UPLOAD.dir)
 
 export interface IFile {
     fileName: string
@@ -48,24 +51,36 @@ const cardsSchema = new mongoose.Schema<IProduct>(
 
 cardsSchema.index({ title: 'text' })
 
-// Можно лучше: удалять старое изображением перед обновлением сущности
+// Удаляем файл картинки товара. basename отрезает любые ../,
+// поэтому удалить что-то за пределами папки с картинками нельзя.
+const removeImage = (fileName: string | undefined) => {
+    if (!fileName) {
+        return
+    }
+    unlink(join(imagesDir, basename(fileName)), (err) => {
+        if (err) {
+            console.log(err.message)
+        }
+    })
+}
+
+// Перед заменой картинки удаляем старый файл, если картинка действительно новая
 cardsSchema.pre('findOneAndUpdate', async function deleteOldImage() {
-    // @ts-ignore
-    const updateImage = this.getUpdate().$set?.image
+    const update = this.getUpdate() as { $set?: { image?: IFile } } | null
+    const newImage = update?.$set?.image
+    if (!newImage) {
+        return
+    }
     const docToUpdate = await this.model.findOne(this.getQuery())
-    if (updateImage && docToUpdate) {
-        unlink(
-            join(__dirname, `../public/${docToUpdate.image.fileName}`),
-            (err) => console.log(err)
-        )
+    const oldFileName = docToUpdate?.image?.fileName
+    if (oldFileName && basename(oldFileName) !== basename(newImage.fileName)) {
+        removeImage(oldFileName)
     }
 })
 
-// Можно лучше: удалять файл с изображением после удаление сущности
-cardsSchema.post('findOneAndDelete', async (doc: IProduct) => {
-    unlink(join(__dirname, `../public/${doc.image.fileName}`), (err) =>
-        console.log(err)
-    )
+// После удаления товара удаляем и его картинку
+cardsSchema.post('findOneAndDelete', async (doc: IProduct | null) => {
+    removeImage(doc?.image?.fileName)
 })
 
 export default mongoose.model<IProduct>('product', cardsSchema)
