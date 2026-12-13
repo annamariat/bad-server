@@ -25,6 +25,8 @@ export const enum RequestStatus {
     Failed = 'failed',
 }
 
+const SAFE_METHODS = ['GET', 'HEAD', 'OPTIONS']
+
 export type ApiListResponse<Type> = {
     total: number
     items: Type[]
@@ -53,12 +55,46 @@ class Api {
                   )
     }
 
+    // CSRF-токен нужен для всех запросов, которые меняют данные.
+    // Сервер кладёт секрет в httpOnly-куку, а токен отдаёт в ответе.
+    private csrfToken: string | null = null
+
+    private async getCsrfToken(force = false): Promise<string> {
+        if (!this.csrfToken || force) {
+            const res = await fetch(`${this.baseUrl}/auth/csrf-token`, {
+                credentials: 'include',
+            })
+            const data = await this.handleResponse<{ csrfToken: string }>(res)
+            this.csrfToken = data.csrfToken
+        }
+        return this.csrfToken
+    }
+
+    private async send(endpoint: string, options: RequestInit, method: string) {
+        const headers: Record<string, string> = {
+            ...((this.options.headers as Record<string, string>) ?? {}),
+            ...((options.headers as Record<string, string>) ?? {}),
+        }
+        if (!SAFE_METHODS.includes(method)) {
+            headers['X-CSRF-Token'] = await this.getCsrfToken()
+        }
+        return fetch(`${this.baseUrl}${endpoint}`, {
+            ...this.options,
+            ...options,
+            headers,
+            credentials: 'include',
+        })
+    }
+
     protected async request<T>(endpoint: string, options: RequestInit) {
         try {
-            const res = await fetch(`${this.baseUrl}${endpoint}`, {
-                ...this.options,
-                ...options,
-            })
+            const method = (options.method ?? 'GET').toUpperCase()
+            let res = await this.send(endpoint, options, method)
+            // Кука с секретом могла устареть: берём новый токен и пробуем ещё раз
+            if (res.status === 403 && !SAFE_METHODS.includes(method)) {
+                await this.getCsrfToken(true)
+                res = await this.send(endpoint, options, method)
+            }
             return await this.handleResponse<T>(res)
         } catch (error) {
             return Promise.reject(error)
@@ -78,7 +114,7 @@ class Api {
     ) => {
         try {
             return await this.request<T>(endpoint, options)
-        } catch (error) {
+        } catch {
             const refreshData = await this.refreshToken()
             if (!refreshData.success) {
                 return Promise.reject(refreshData)
@@ -293,13 +329,12 @@ export class WebLarekAPI extends Api implements IWebLarekAPI {
 
     logoutUser = () => {
         return this.request<ServerResponse<unknown>>('/auth/logout', {
-            method: 'GET',
+            method: 'POST',
             credentials: 'include',
         })
     }
 
     createProduct = (data: Omit<IProduct, '_id'>) => {
-        console.log(data)
         return this.requestWithRefresh<IProduct>('/product', {
             method: 'POST',
             body: JSON.stringify(data),

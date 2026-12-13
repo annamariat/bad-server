@@ -7,25 +7,28 @@ import NotFoundError from '../errors/not-found-error'
 import UnauthorizedError from '../errors/unauthorized-error'
 import UserModel, { Role } from '../models/user'
 
-// есть файл middlewares/auth.js, в нём мидлвэр для проверки JWT;
-
+// Проверка JWT из заголовка Authorization
 const auth = async (req: Request, res: Response, next: NextFunction) => {
-    let payload: JwtPayload | null = null
     const authHeader = req.header('Authorization')
     if (!authHeader?.startsWith('Bearer ')) {
-        throw new UnauthorizedError('Невалидный токен')
+        // В асинхронной мидлваре нельзя бросать ошибку: Express 4 её не поймает
+        return next(new UnauthorizedError('Невалидный токен'))
     }
     try {
-        const accessTokenParts = authHeader.split(' ')
-        const aTkn = accessTokenParts[1]
-        payload = jwt.verify(aTkn, ACCESS_TOKEN.secret) as JwtPayload
+        const accessToken = authHeader.slice('Bearer '.length)
+        const payload = jwt.verify(
+            accessToken,
+            ACCESS_TOKEN.secret
+        ) as JwtPayload
 
-        const user = await UserModel.findOne(
-            {
-                _id: new Types.ObjectId(payload.sub),
-            },
-            { password: 0, salt: 0 }
-        )
+        if (!payload.sub || !Types.ObjectId.isValid(payload.sub)) {
+            return next(new UnauthorizedError('Невалидный токен'))
+        }
+
+        const user = await UserModel.findById(payload.sub, {
+            password: 0,
+            tokens: 0,
+        })
 
         if (!user) {
             return next(new ForbiddenError('Нет доступа'))

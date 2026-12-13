@@ -1,24 +1,14 @@
-import { NextFunction, Request, Response } from 'express'
-import fs from 'fs'
-import path from 'path'
+import express from 'express'
 
+// Раздача картинок и других файлов из папки public.
+// express.static сам нормализует путь и не выпускает запрос за пределы
+// baseDir (защита от Path Traversal вида /../../.env), не отдаёт скрытые
+// файлы, а браузер кэширует ответ на сутки — это снижает нагрузку на сервер.
 export default function serveStatic(baseDir: string) {
-    return (req: Request, res: Response, next: NextFunction) => {
-        // Определяем полный путь к запрашиваемому файлу
-        const filePath = path.join(baseDir, req.path)
-
-        // Проверяем, существует ли файл
-        fs.access(filePath, fs.constants.F_OK, (err) => {
-            if (err) {
-                // Файл не существует отдаем дальше мидлварам
-                return next()
-            }
-            // Файл существует, отправляем его клиенту
-            return res.sendFile(filePath, (err) => {
-                if (err) {
-                    next(err)
-                }
-            })
-        })
-    }
+    return express.static(baseDir, {
+        dotfiles: 'deny',
+        index: false,
+        redirect: false,
+        maxAge: '1d',
+    })
 }

@@ -9,28 +9,41 @@ import {
     updateOrder,
 } from '../controllers/order'
 import auth, { roleGuardMiddleware } from '../middlewares/auth'
-import { validateOrderBody } from '../middlewares/validations'
+import {
+    validateIdParam,
+    validateOrderBody,
+    validateOrderNumberParam,
+    validateOrderStatusBody,
+} from '../middlewares/validations'
 import { Role } from '../models/user'
 
 const orderRouter = Router()
+const adminOnly = roleGuardMiddleware(Role.Admin)
 
 orderRouter.post('/', auth, validateOrderBody, createOrder)
-orderRouter.get('/all', auth, getOrders)
+orderRouter.get('/all', auth, adminOnly, getOrders)
 orderRouter.get('/all/me', auth, getOrdersCurrentUser)
+orderRouter.get(
+    '/me/:orderNumber',
+    auth,
+    validateOrderNumberParam,
+    getOrderCurrentUserByNumber
+)
 orderRouter.get(
     '/:orderNumber',
     auth,
-    roleGuardMiddleware(Role.Admin),
+    adminOnly,
+    validateOrderNumberParam,
     getOrderByNumber
 )
-orderRouter.get('/me/:orderNumber', auth, getOrderCurrentUserByNumber)
 orderRouter.patch(
     '/:orderNumber',
     auth,
-    roleGuardMiddleware(Role.Admin),
+    adminOnly,
+    validateOrderNumberParam,
+    validateOrderStatusBody,
     updateOrder
 )
-
-orderRouter.delete('/:id', auth, roleGuardMiddleware(Role.Admin), deleteOrder)
+orderRouter.delete('/:id', auth, adminOnly, validateIdParam, deleteOrder)
 
 export default orderRouter

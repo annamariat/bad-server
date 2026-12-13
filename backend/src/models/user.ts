@@ -1,12 +1,14 @@
-/* eslint-disable no-param-reassign */
 import crypto from 'crypto'
 import jwt from 'jsonwebtoken'
 import mongoose, { Document, HydratedDocument, Model, Types } from 'mongoose'
+import bcrypt from 'bcryptjs'
 import validator from 'validator'
-import md5 from 'md5'
 
 import { ACCESS_TOKEN, REFRESH_TOKEN } from '../config'
 import UnauthorizedError from '../errors/unauthorized-error'
+
+const BCRYPT_ROUNDS = 10
+const MAX_SESSIONS = 10
 
 export enum Role {
     Customer = 'customer',
@@ -34,7 +36,7 @@ interface IUserMethods {
     calculateOrderStats(): Promise<void>
 }
 
-interface IUserModel extends Model<IUser, {}, IUserMethods> {
+interface IUserModel extends Model<IUser, object, IUserMethods> {
     findUserByCredentials: (
         email: string,
         password: string
@@ -80,6 +82,7 @@ const userSchema = new mongoose.Schema<IUser, IUserModel, IUserMethods>(
         },
         phone: {
             type: String,
+            maxlength: [20, 'Слишком длинный телефон'],
         },
         lastOrderDate: {
             type: Date,
@@ -106,55 +109,55 @@ const userSchema = new mongoose.Schema<IUser, IUserModel, IUserMethods>(
         toJSON: {
             virtuals: true,
             transform: (_doc, ret) => {
-                const { tokens: _tokens, password: _password, _id, roles: _roles, ...rest } = ret
+                const {
+                    tokens: _tokens,
+                    password: _password,
+                    _id,
+                    roles: _roles,
+                    ...rest
+                } = ret
                 return rest
             },
         },
     }
 )
 
-// Возможно добавление хеша в контроллере регистрации
-userSchema.pre('save', async function hashingPassword(next) {
-    try {
-        if (this.isModified('password')) {
-            this.password = md5(this.password)
-        }
-        next()
-    } catch (error) {
-        next(error as Error)
+// Пароль храним только в виде хеша bcrypt с солью.
+// md5 для паролей не годится: он быстрый и легко подбирается по таблицам.
+userSchema.pre('save', async function hashingPassword() {
+    if (this.isModified('password')) {
+        this.password = await bcrypt.hash(this.password, BCRYPT_ROUNDS)
     }
 })
 
 // Можно лучше: централизованное создание accessToken и  refresh токена
 
 userSchema.methods.generateAccessToken = function generateAccessToken() {
-    const user = this
     // Создание accessToken токена возможно в контроллере авторизации
     return jwt.sign(
         {
-            _id: user._id.toString(),
-            email: user.email,
+            _id: this._id.toString(),
+            email: this.email,
         },
         ACCESS_TOKEN.secret,
         {
             expiresIn: ACCESS_TOKEN.expiry,
-            subject: user.id.toString(),
+            subject: this.id.toString(),
         }
     )
 }
 
 userSchema.methods.generateRefreshToken =
     async function generateRefreshToken() {
-        const user = this
         // Создание refresh токена возможно в контроллере авторизации/регистрации
         const refreshToken = jwt.sign(
             {
-                _id: user._id.toString(),
+                _id: this._id.toString(),
             },
             REFRESH_TOKEN.secret,
             {
                 expiresIn: REFRESH_TOKEN.expiry,
-                subject: user.id.toString(),
+                subject: this.id.toString(),
             }
         )
 
@@ -164,9 +167,12 @@ userSchema.methods.generateRefreshToken =
             .update(refreshToken)
             .digest('hex')
 
-        // Сохраняем refresh токена в базу данных, можно делать в контроллере авторизации/регистрации
-        user.tokens.push({ token: rTknHash })
-        await user.save()
+        // Сохраняем хеш refresh-токена; храним не больше MAX_SESSIONS последних
+        this.tokens.push({ token: rTknHash })
+        if (this.tokens.length > MAX_SESSIONS) {
+            this.tokens = this.tokens.slice(-MAX_SESSIONS)
+        }
+        await this.save()
 
         return refreshToken
     }
@@ -178,7 +184,7 @@ userSchema.statics.findUserByCredentials = async function findByCredentials(
     const user = await this.findOne({ email })
         .select('+password')
         .orFail(() => new UnauthorizedError('Неправильные почта или пароль'))
-    const passwdMatch = md5(password) === user.password
+    const passwdMatch = await bcrypt.compare(password, user.password)
     if (!passwdMatch) {
         return Promise.reject(
             new UnauthorizedError('Неправильные почта или пароль')
@@ -188,9 +194,8 @@ userSchema.statics.findUserByCredentials = async function findByCredentials(
 }
 
 userSchema.methods.calculateOrderStats = async function calculateOrderStats() {
-    const user = this
     const orderStats = await mongoose.model('order').aggregate([
-        { $match: { customer: user._id } },
+        { $match: { customer: this._id } },
         {
             $group: {
                 _id: null,
@@ -204,18 +209,18 @@ userSchema.methods.calculateOrderStats = async function calculateOrderStats() {
 
     if (orderStats.length > 0) {
         const stats = orderStats[0]
-        user.totalAmount = stats.totalAmount
-        user.orderCount = stats.orderCount
-        user.lastOrderDate = stats.lastOrderDate
-        user.lastOrder = stats.lastOrder
+        this.totalAmount = stats.totalAmount
+        this.orderCount = stats.orderCount
+        this.lastOrderDate = stats.lastOrderDate
+        this.lastOrder = stats.lastOrder
     } else {
-        user.totalAmount = 0
-        user.orderCount = 0
-        user.lastOrderDate = null
-        user.lastOrder = null
+        this.totalAmount = 0
+        this.orderCount = 0
+        this.lastOrderDate = null
+        this.lastOrder = null
     }
 
-    await user.save()
+    await this.save()
 }
 const UserModel = mongoose.model<IUser, IUserModel>('user', userSchema)
 

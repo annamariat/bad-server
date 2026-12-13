@@ -1,5 +1,5 @@
 import { AsyncThunk } from '@reduxjs/toolkit'
-import { useDispatch, useSelector } from '@store/hooks'
+import { ThunkApiConfig, useDispatch, useSelector } from '@store/hooks'
 import { RootState } from '@store/store'
 import { useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
@@ -15,8 +15,10 @@ interface PaginationResult<_, U> {
     setLimit: (limit: number) => void
 }
 
-const usePagination = <T, U>(
-    asyncAction: AsyncThunk<T, Record<string, unknown>, any>,
+type PaginatedResponse = { pagination: { totalPages: number } }
+
+const usePagination = <T extends PaginatedResponse, U>(
+    asyncAction: AsyncThunk<T, Record<string, unknown>, ThunkApiConfig>,
     selector: (state: RootState) => U[],
     defaultLimit: number
 ): PaginationResult<T, U> => {
@@ -32,22 +34,33 @@ const usePagination = <T, U>(
 
     const limit = Number(searchParams.get('limit')) || defaultLimit
 
-    const fetchData = async (params: Record<string, any>) => {
-        const response: any = await dispatch(asyncAction(params))
-        setTotalPages(response.payload.pagination.totalPages)
-    }
-
     useEffect(() => {
         const params = Object.fromEntries(searchParams.entries())
-        fetchData({ ...params, page: currentPage, limit }).then(() => {
-            if (data.length === 0 && currentPage > 1) {
-                setPage(1)
-            }
-        })
-    }, [currentPage, limit, searchParams])
+        dispatch(asyncAction({ ...params, page: currentPage, limit }))
+            .unwrap()
+            .then((response) => {
+                const pages = response.pagination.totalPages
+                setTotalPages(pages)
+                // На этой странице ничего нет — возвращаемся на первую
+                if (currentPage > 1 && currentPage > pages) {
+                    const updatedParams = new URLSearchParams(searchParams)
+                    updatedParams.set('page', '1')
+                    setSearchParams(updatedParams)
+                }
+            })
+            .catch(() => undefined)
+    }, [
+        asyncAction,
+        dispatch,
+        currentPage,
+        limit,
+        searchParams,
+        setSearchParams,
+    ])
 
-    const updateURL = (newParams: Record<string, any>) => {
-        3
+    const updateURL = (
+        newParams: Record<string, string | number | undefined>
+    ) => {
         const updatedParams = new URLSearchParams(searchParams)
         Object.entries(newParams).forEach(([key, value]) => {
             if (value !== undefined) {
