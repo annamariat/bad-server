@@ -81,7 +81,6 @@ export const getOrders = async (
                 },
             },
             { $unwind: '$customer' },
-            { $unwind: '$products' },
         ]
 
         const searchRegex = getSearchRegExp(query.search)
@@ -94,34 +93,33 @@ export const getOrders = async (
                 searchConditions.push({ orderNumber: searchNumber })
             }
             aggregatePipeline.push({ $match: { $or: searchConditions } })
-            filters.$or = searchConditions
         }
 
-        aggregatePipeline.push(
-            {
-                $sort: getSort(
-                    query.sortField,
-                    query.sortOrder,
-                    sortableFields
-                ),
-            },
-            { $skip: skip },
-            { $limit: limit },
-            {
-                $group: {
-                    _id: '$_id',
-                    orderNumber: { $first: '$orderNumber' },
-                    status: { $first: '$status' },
-                    totalAmount: { $first: '$totalAmount' },
-                    products: { $push: '$products' },
-                    customer: { $first: '$customer' },
-                    createdAt: { $first: '$createdAt' },
+        const [orders, counted] = await Promise.all([
+            Order.aggregate([
+                ...aggregatePipeline,
+                {
+                    $sort: getSort(
+                        query.sortField,
+                        query.sortOrder,
+                        sortableFields
+                    ),
                 },
-            }
-        )
-
-        const orders = await Order.aggregate(aggregatePipeline)
-        const totalOrders = await Order.countDocuments(filters)
+                { $skip: skip },
+                { $limit: limit },
+                // Агрегация не вызывает toJSON модели, поэтому секретные
+                // поля покупателя убираем явно: хеш пароля, токены, роли
+                {
+                    $project: {
+                        'customer.password': 0,
+                        'customer.tokens': 0,
+                        'customer.roles': 0,
+                    },
+                },
+            ]),
+            Order.aggregate([...aggregatePipeline, { $count: 'total' }]),
+        ])
+        const totalOrders = counted[0]?.total ?? 0
         const totalPages = Math.ceil(totalOrders / limit)
 
         return res.status(200).json({
